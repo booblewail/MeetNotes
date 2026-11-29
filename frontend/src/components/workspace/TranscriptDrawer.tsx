@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Search, Volume2 } from "lucide-react";
 import { api } from "@/lib/api";
 import { formatOffsetMs } from "@/lib/markdown";
@@ -9,10 +9,146 @@ import { useSessionStore } from "@/store/sessionStore";
 
 const LOW_CONFIDENCE_THRESHOLD = 0.75;
 
+function renderSegmentText(seg: TranscriptSegment): ReactNode {
+  if (!seg.words || seg.words.length === 0) {
+    return seg.has_low_confidence ? (
+      <span className="low-confidence-token">{seg.text}</span>
+    ) : (
+      seg.text
+    );
+  }
+
+  const nodes: ReactNode[] = [];
+  let plainBuffer = "";
+  const flushPlain = () => {
+    if (plainBuffer) {
+      nodes.push(plainBuffer);
+      plainBuffer = "";
+    }
+  };
+
+  for (let idx = 0; idx < seg.words.length; idx += 1) {
+    const w = seg.words[idx];
+    const prefix = idx > 0 ? " " : "";
+    if (w.confidence < LOW_CONFIDENCE_THRESHOLD) {
+      plainBuffer += prefix;
+      flushPlain();
+      nodes.push(
+        <span
+          key={`${seg.id}-w-${idx}`}
+          title={`Low confidence (${Math.round(w.confidence * 100)}%)`}
+          className="low-confidence-token"
+        >
+          {w.word}
+        </span>
+      );
+    } else {
+      plainBuffer += prefix + w.word;
+    }
+  }
+  flushPlain();
+  return nodes;
+}
+
+interface TranscriptTurnProps {
+  segment: TranscriptSegment;
+  isHighlighted: boolean;
+  audioAvailable: boolean;
+  onPlayAudio: (startMs: number) => void;
+  registerRef: (id: string, el: HTMLLIElement | null) => void;
+}
+
+const TranscriptTurn = memo(function TranscriptTurn({
+  segment,
+  isHighlighted,
+  audioAvailable,
+  onPlayAudio,
+  registerRef,
+}: TranscriptTurnProps) {
+  const setRef = useCallback(
+    (el: HTMLLIElement | null) => {
+      registerRef(segment.id, el);
+    },
+    [registerRef, segment.id]
+  );
+
+  return (
+    <li
+      ref={setRef}
+      className={`mn-transcript-row py-3 transition-colors ${
+        isHighlighted
+          ? "rounded-xl bg-accent-soft px-3 border-l-2 border-accent"
+          : "px-1"
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2 text-xs">
+        <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
+          <span
+            className="h-2 w-2 rounded-full"
+            style={{ backgroundColor: segment.speaker_color }}
+            aria-hidden="true"
+          />
+          <span>{segment.speaker_label}</span>
+        </span>
+
+        <button
+          type="button"
+          disabled={!audioAvailable}
+          onClick={() => onPlayAudio(segment.start_ms)}
+          title={
+            audioAvailable
+              ? "Play 10s audio clip around this turn"
+              : "Timestamp"
+          }
+          className="inline-flex items-center gap-1 text-[11px] tabular-nums text-ink-muted hover:text-accent disabled:cursor-default disabled:hover:text-ink-muted"
+        >
+          {audioAvailable && (
+            <Volume2 className="h-3 w-3" aria-hidden="true" />
+          )}
+          <span>{formatOffsetMs(segment.start_ms)}</span>
+        </button>
+      </div>
+
+      <p className="mt-1 text-[13.5px] leading-relaxed text-ink">
+        {renderSegmentText(segment)}
+      </p>
+    </li>
+  );
+});
+
+const InterimTurn = memo(function InterimTurn() {
+  const interimSegment = useSessionStore((s) => s.interimSegment);
+  if (!interimSegment) return null;
+
+  return (
+    <div className="mt-2 rounded-xl bg-surface-elevated/80 p-3 text-[13.5px] italic text-ink-muted">
+      <div className="mb-1 flex items-center justify-between text-xs not-italic">
+        <span className="font-medium text-ink">
+          {interimSegment.speaker_label}
+        </span>
+        <span className="tabular-nums text-[11px]">
+          {formatOffsetMs(interimSegment.start_ms)}
+        </span>
+      </div>
+      {interimSegment.text}
+    </div>
+  );
+});
+
+function TranscriptEmptyState({ hasQuery }: { hasQuery: boolean }) {
+  const hasInterim = useSessionStore((s) => s.interimSegment !== null);
+  if (hasInterim) return null;
+
+  return (
+    <p className="py-10 text-center text-xs text-ink-muted">
+      {hasQuery ? "No matching utterances." : "Waiting for speech…"}
+    </p>
+  );
+}
+
 export function TranscriptDrawer({ sessionId }: { sessionId: string }) {
   const speakers = useSessionStore((s) => s.speakers);
   const segments = useSessionStore((s) => s.segments);
-  const interimSegment = useSessionStore((s) => s.interimSegment);
   const highlightedSegmentIds = useSessionStore((s) => s.highlightedSegmentIds);
   const audioAvailable = useSessionStore((s) => s.audioAvailable);
 
@@ -24,6 +160,22 @@ export function TranscriptDrawer({ sessionId }: { sessionId: string }) {
   const [speakerDraft, setSpeakerDraft] = useState("");
 
   const segmentRefs = useRef<Record<string, HTMLLIElement | null>>({});
+
+  const registerSegmentRef = useCallback(
+    (id: string, el: HTMLLIElement | null) => {
+      if (el) {
+        segmentRefs.current[id] = el;
+      } else {
+        delete segmentRefs.current[id];
+      }
+    },
+    []
+  );
+
+  const highlightedSet = useMemo(
+    () => new Set(highlightedSegmentIds),
+    [highlightedSegmentIds]
+  );
 
   useEffect(() => {
     if (highlightedSegmentIds.length === 0) return;
@@ -42,41 +194,15 @@ export function TranscriptDrawer({ sessionId }: { sessionId: string }) {
     applySpeakerLocal(updated);
   };
 
-  const normalizedQuery = query.trim().toLowerCase();
-  const visibleSegments = normalizedQuery
-    ? segments.filter(
-        (seg) =>
-          seg.text.toLowerCase().includes(normalizedQuery) ||
-          seg.speaker_label.toLowerCase().includes(normalizedQuery)
-      )
-    : segments;
-
-  const renderSegmentText = (seg: TranscriptSegment) => {
-    if (!seg.words || seg.words.length === 0) {
-      return (
-        <span className={seg.has_low_confidence ? "low-confidence-token" : ""}>
-          {seg.text}
-        </span>
-      );
-    }
-    return seg.words.map((w, idx) => {
-      const low = w.confidence < LOW_CONFIDENCE_THRESHOLD;
-      return (
-        <span
-          key={`${seg.id}-w-${idx}`}
-          title={
-            low
-              ? `Low confidence (${Math.round(w.confidence * 100)}%)`
-              : undefined
-          }
-          className={low ? "low-confidence-token" : undefined}
-        >
-          {w.word}
-          {idx < seg.words.length - 1 ? " " : ""}
-        </span>
-      );
-    });
-  };
+  const visibleSegments = useMemo(() => {
+    const normalizedQuery = query.trim().toLowerCase();
+    if (!normalizedQuery) return segments;
+    return segments.filter(
+      (seg) =>
+        seg.text.toLowerCase().includes(normalizedQuery) ||
+        seg.speaker_label.toLowerCase().includes(normalizedQuery)
+    );
+  }, [segments, query]);
 
   return (
     <aside
@@ -171,76 +297,24 @@ export function TranscriptDrawer({ sessionId }: { sessionId: string }) {
 
       {/* Conversational Feed */}
       <div className="min-h-0 flex-1 overflow-y-auto pr-1">
-        {visibleSegments.length === 0 && !interimSegment ? (
-          <p className="py-10 text-center text-xs text-ink-muted">
-            {query ? "No matching utterances." : "Waiting for speech…"}
-          </p>
+        {visibleSegments.length === 0 ? (
+          <TranscriptEmptyState hasQuery={Boolean(query.trim())} />
         ) : (
           <ul className="divide-y divide-border/70">
-            {visibleSegments.map((seg) => {
-              const isHighlighted = highlightedSegmentIds.includes(seg.id);
-              return (
-                <li
-                  key={seg.id}
-                  ref={(el) => {
-                    segmentRefs.current[seg.id] = el;
-                  }}
-                  className={`py-3 transition-colors ${
-                    isHighlighted
-                      ? "rounded-xl bg-accent-soft px-3 border-l-2 border-accent"
-                      : "px-1"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
-                      <span
-                        className="h-2 w-2 rounded-full"
-                        style={{ backgroundColor: seg.speaker_color }}
-                        aria-hidden="true"
-                      />
-                      <span>{seg.speaker_label}</span>
-                    </span>
-
-                    <button
-                      type="button"
-                      disabled={!audioAvailable}
-                      onClick={() => playAudioAtMs(seg.start_ms)}
-                      title={
-                        audioAvailable
-                          ? "Play 10s audio clip around this turn"
-                          : "Timestamp"
-                      }
-                      className="inline-flex items-center gap-1 text-[11px] tabular-nums text-ink-muted hover:text-accent disabled:cursor-default disabled:hover:text-ink-muted"
-                    >
-                      {audioAvailable && (
-                        <Volume2 className="h-3 w-3" aria-hidden="true" />
-                      )}
-                      <span>{formatOffsetMs(seg.start_ms)}</span>
-                    </button>
-                  </div>
-
-                  <p className="mt-1 text-[13.5px] leading-relaxed text-ink">
-                    {renderSegmentText(seg)}
-                  </p>
-                </li>
-              );
-            })}
+            {visibleSegments.map((seg) => (
+              <TranscriptTurn
+                key={seg.id}
+                segment={seg}
+                isHighlighted={highlightedSet.has(seg.id)}
+                audioAvailable={audioAvailable}
+                onPlayAudio={playAudioAtMs}
+                registerRef={registerSegmentRef}
+              />
+            ))}
           </ul>
         )}
 
-        {interimSegment && (
-          <div className="mt-2 rounded-xl bg-surface-elevated/80 p-3 text-[13.5px] italic text-ink-muted">
-            <div className="mb-1 flex items-center justify-between text-xs not-italic">
-              <span className="font-medium text-ink">
-                {interimSegment.speaker_label}
-              </span>
-              <span className="tabular-nums text-[11px]">
-                {formatOffsetMs(interimSegment.start_ms)}
-              </span>
-            </div>
-            {interimSegment.text}
-          </div>
-        )}
+        <InterimTurn />
       </div>
     </aside>
   );

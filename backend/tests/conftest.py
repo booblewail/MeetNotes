@@ -28,6 +28,8 @@ get_settings.cache_clear()
 from app.core import database  # noqa: E402
 from app.core.redis import broker  # noqa: E402
 import app.models  # noqa: F401, E402
+from app.api.deps import clear_user_cache  # noqa: E402
+from app.core.rate_limit import clear_rate_limits  # noqa: E402
 from app.main import app as fastapi_app  # noqa: E402
 from app.services.consolidation import clear_export_cache  # noqa: E402
 from app.services.embeddings import clear_query_embedding_cache  # noqa: E402
@@ -41,6 +43,8 @@ async def reset_test_db_and_broker(tmp_path: Path) -> AsyncGenerator[None, None]
     database.configure_database(db_url)
     broker.use_memory_backend(True)
     audio_storage._s3_available = False
+    clear_user_cache()
+    clear_rate_limits()
     clear_export_cache()
     clear_query_embedding_cache()
 

@@ -32,6 +32,7 @@ export interface SessionStoreState {
   pinnedMoments: PinnedMoment[];
   speakers: Speaker[];
   segments: TranscriptSegment[];
+  segmentStartMsById: Record<string, number>;
   interimSegment: InterimTranscript | null;
   sections: AgendaSection[];
   blocks: NoteBlock[];
@@ -80,6 +81,7 @@ const initialState = {
   pinnedMoments: [] as PinnedMoment[],
   speakers: [] as Speaker[],
   segments: [] as TranscriptSegment[],
+  segmentStartMsById: {} as Record<string, number>,
   interimSegment: null as InterimTranscript | null,
   sections: [] as AgendaSection[],
   blocks: [] as NoteBlock[],
@@ -109,6 +111,10 @@ export const useSessionStore = create<SessionStoreState>((set, get) => ({
   ...initialState,
 
   hydrateSession(detail) {
+    const segmentStartMsById: Record<string, number> = {};
+    for (const seg of detail.segments || []) {
+      segmentStartMsById[seg.id] = seg.start_ms;
+    }
     set({
       sessionId: detail.id,
       title: detail.title,
@@ -121,6 +127,7 @@ export const useSessionStore = create<SessionStoreState>((set, get) => ({
       pinnedMoments: detail.pinned_moments || [],
       speakers: detail.speakers || [],
       segments: detail.segments || [],
+      segmentStartMsById,
       sections: detail.sections || [],
       blocks: detail.blocks || [],
       actionItems: detail.action_items || [],
@@ -277,6 +284,13 @@ export const useSessionStore = create<SessionStoreState>((set, get) => ({
           segments: upsertById(s.segments, event.segment).sort(
             (a, b) => a.start_ms - b.start_ms
           ),
+          segmentStartMsById:
+            s.segmentStartMsById[event.segment.id] === event.segment.start_ms
+              ? s.segmentStartMsById
+              : {
+                  ...s.segmentStartMsById,
+                  [event.segment.id]: event.segment.start_ms,
+                },
         }));
         break;
 
@@ -353,20 +367,30 @@ export const useSessionStore = create<SessionStoreState>((set, get) => ({
       case "session.redacted": {
         const redactedSet = new Set(event.redacted_segment_ids);
         const deletedBlkSet = new Set(event.deleted_block_ids);
-        set((s) => ({
-          segments: s.segments.filter((seg) => !redactedSet.has(seg.id)),
-          blocks: s.blocks
-            .filter((b) => !deletedBlkSet.has(b.id))
-            .map((b) => ({
-              ...b,
-              source_segment_ids: b.source_segment_ids.filter(
-                (id) => !redactedSet.has(id)
-              ),
-            })),
-          actionItems: s.actionItems.filter(
-            (a) => !a.block_id || !deletedBlkSet.has(a.block_id)
-          ),
-        }));
+        set((s) => {
+          let nextStartMap = s.segmentStartMsById;
+          if (event.redacted_segment_ids.length > 0) {
+            nextStartMap = { ...s.segmentStartMsById };
+            for (const rid of event.redacted_segment_ids) {
+              delete nextStartMap[rid];
+            }
+          }
+          return {
+            segments: s.segments.filter((seg) => !redactedSet.has(seg.id)),
+            segmentStartMsById: nextStartMap,
+            blocks: s.blocks
+              .filter((b) => !deletedBlkSet.has(b.id))
+              .map((b) => ({
+                ...b,
+                source_segment_ids: b.source_segment_ids.filter(
+                  (id) => !redactedSet.has(id)
+                ),
+              })),
+            actionItems: s.actionItems.filter(
+              (a) => !a.block_id || !deletedBlkSet.has(a.block_id)
+            ),
+          };
+        });
         break;
       }
 

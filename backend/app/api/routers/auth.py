@@ -4,8 +4,9 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, invalidate_user_cache
 from app.core.database import get_db
+from app.core.rate_limit import rate_limit
 from app.core.security import create_access_token, hash_password, verify_password
 from app.models import User
 from app.schemas.api_schemas import (
@@ -20,7 +21,10 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 @router.post(
-    "/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED
+    "/register",
+    response_model=TokenResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[rate_limit("auth_register", max_requests=10)],
 )
 async def register(
     payload: UserRegisterRequest,
@@ -48,7 +52,11 @@ async def register(
     )
 
 
-@router.post("/login", response_model=TokenResponse)
+@router.post(
+    "/login",
+    response_model=TokenResponse,
+    dependencies=[rate_limit("auth_login", max_requests=20)],
+)
 async def login(
     payload: UserLoginRequest,
     db: AsyncSession = Depends(get_db),
@@ -68,21 +76,37 @@ async def login(
     )
 
 
-@router.get("/me", response_model=UserResponse)
+@router.get(
+    "/me",
+    response_model=UserResponse,
+    dependencies=[rate_limit("auth_me", max_requests=120)],
+)
 async def get_me(current_user: User = Depends(get_current_user)) -> UserResponse:
     return UserResponse.model_validate(current_user)
 
 
-@router.patch("/me", response_model=UserResponse)
+@router.patch(
+    "/me",
+    response_model=UserResponse,
+    dependencies=[rate_limit("auth_me", max_requests=120)],
+)
 async def update_me(
     payload: UserUpdateRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserResponse:
+    result = await db.execute(select(User).where(User.id == current_user.id))
+    user = result.scalar_one_or_none()
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
     if payload.full_name is not None:
-        current_user.full_name = payload.full_name.strip()
+        user.full_name = payload.full_name.strip()
     if payload.default_audio_retention is not None:
-        current_user.default_audio_retention = payload.default_audio_retention
+        user.default_audio_retention = payload.default_audio_retention
     await db.commit()
-    await db.refresh(current_user)
-    return UserResponse.model_validate(current_user)
+    await db.refresh(user)
+    invalidate_user_cache(user.id)
+    return UserResponse.model_validate(user)

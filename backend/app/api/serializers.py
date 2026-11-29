@@ -103,9 +103,25 @@ def serialize_action_item(item: ActionItem) -> ActionItemPayload:
     )
 
 
-def serialize_session_summary(session: Session) -> SessionSummaryResponse:
-    sections = sorted(session.sections, key=lambda s: (s.order_index, s.start_ms))
-    blocks = list(session.blocks)
+def serialize_session_summary(
+    session: Session,
+    *,
+    agenda_preview: list[str] | None = None,
+    decision_count: int | None = None,
+    action_item_count: int | None = None,
+) -> SessionSummaryResponse:
+    if agenda_preview is None:
+        sections = sorted(
+            session.sections, key=lambda s: (s.order_index, s.start_ms)
+        )
+        agenda_preview = [sec.title for sec in sections[:4]]
+    if decision_count is None:
+        decision_count = sum(
+            1 for b in session.blocks if b.block_type == "decision"
+        )
+    if action_item_count is None:
+        action_item_count = len(session.action_items)
+
     return SessionSummaryResponse(
         id=session.id,
         title=session.title,
@@ -114,9 +130,9 @@ def serialize_session_summary(session: Session) -> SessionSummaryResponse:
         duration_ms=session.duration_ms,
         audio_retention=session.audio_retention,  # type: ignore[arg-type]
         audio_available=bool(session.audio_s3_key),
-        agenda_preview=[sec.title for sec in sections[:4]],
-        decision_count=sum(1 for b in blocks if b.block_type == "decision"),
-        action_item_count=len(session.action_items),
+        agenda_preview=agenda_preview,
+        decision_count=decision_count,
+        action_item_count=action_item_count,
         created_at=session.created_at,
         updated_at=session.updated_at,
     )

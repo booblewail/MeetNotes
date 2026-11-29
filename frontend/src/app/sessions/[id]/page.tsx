@@ -11,7 +11,7 @@ import { AgendaSidebar } from "@/components/workspace/AgendaSidebar";
 import { NotesDocument } from "@/components/workspace/NotesDocument";
 import { TranscriptDrawer } from "@/components/workspace/TranscriptDrawer";
 import { useSessionSocket } from "@/hooks/useSessionSocket";
-import { ApiError, api, getStoredToken } from "@/lib/api";
+import { ApiError, api, ensureFreshToken } from "@/lib/api";
 import { useSessionStore } from "@/store/sessionStore";
 
 type MobilePane = "notes" | "agenda" | "transcript";
@@ -42,14 +42,13 @@ function WorkspaceInner() {
   );
 
   useEffect(() => {
-    const token = getStoredToken();
-    if (!token) {
-      router.replace("/login");
-      return;
-    }
-
     let cancelled = false;
     const load = async () => {
+      const token = await ensureFreshToken();
+      if (!token) {
+        router.replace("/login");
+        return;
+      }
       setLoading(true);
       setLoadError(null);
       try {

@@ -20,9 +20,14 @@ export function useAudioCapture({
   const [isPaused, setIsPaused] = useState(false);
   const [isSpeechActive, setIsSpeechActive] = useState(false);
   const [vadEngine, setVadEngine] = useState<"silero" | "energy">("energy");
-  const [micLevel, setMicLevel] = useState(0);
   const [elapsedMs, setElapsedMs] = useState(initialElapsedMs);
   const [micError, setMicError] = useState<string | null>(null);
+
+  const micLevelRef = useRef(0);
+  const onSpeechChunkRef = useRef(onSpeechChunk);
+  useEffect(() => {
+    onSpeechChunkRef.current = onSpeechChunk;
+  }, [onSpeechChunk]);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -35,12 +40,19 @@ export function useAudioCapture({
   const startedAtPerfRef = useRef<number | null>(null);
   const isPausedRef = useRef(false);
   const isRecordingRef = useRef(false);
+  const isSpeechActiveRef = useRef(false);
   const sileroSpeechRef = useRef(false);
   const sileroActiveRef = useRef(false);
   const hangoverCounterRef = useRef(0);
   const preRollRef = useRef<Array<{ offsetMs: number; buf: ArrayBuffer }>>([]);
 
   const setDurationMs = useSessionStore((s) => s.setDurationMs);
+
+  const updateSpeechActive = useCallback((next: boolean) => {
+    if (isSpeechActiveRef.current === next) return;
+    isSpeechActiveRef.current = next;
+    setIsSpeechActive(next);
+  }, []);
 
   useEffect(() => {
     if (!isRecording) {
@@ -110,9 +122,9 @@ export function useAudioCapture({
       streamRef.current = null;
     }
     await releaseWakeLock();
-    setMicLevel(0);
-    setIsSpeechActive(false);
-  }, [releaseWakeLock]);
+    micLevelRef.current = 0;
+    updateSpeechActive(false);
+  }, [releaseWakeLock, updateSpeechActive]);
 
   const start = useCallback(async () => {
     setMicError(null);
@@ -145,8 +157,7 @@ export function useAudioCapture({
       workletNode.port.onmessage = (event) => {
         if (!isRecordingRef.current || isPausedRef.current) return;
         const { pcm16, rms } = event.data as { pcm16: ArrayBuffer; rms: number };
-        const clampedLevel = Math.min(1, rms * 5);
-        setMicLevel(clampedLevel);
+        micLevelRef.current = Math.min(1, rms * 5);
 
         const offset = currentOffsetMs();
         const activeSpeech = sileroActiveRef.current
@@ -155,18 +166,18 @@ export function useAudioCapture({
 
         if (activeSpeech) {
           hangoverCounterRef.current = HANGOVER_CHUNKS;
-          setIsSpeechActive(true);
+          updateSpeechActive(true);
           while (preRollRef.current.length > 0) {
             const pre = preRollRef.current.shift();
-            if (pre) onSpeechChunk(pre.offsetMs, pre.buf);
+            if (pre) onSpeechChunkRef.current(pre.offsetMs, pre.buf);
           }
-          onSpeechChunk(offset, pcm16);
+          onSpeechChunkRef.current(offset, pcm16);
         } else if (hangoverCounterRef.current > 0) {
           hangoverCounterRef.current -= 1;
-          setIsSpeechActive(true);
-          onSpeechChunk(offset, pcm16);
+          updateSpeechActive(true);
+          onSpeechChunkRef.current(offset, pcm16);
         } else {
-          setIsSpeechActive(false);
+          updateSpeechActive(false);
           preRollRef.current.push({ offsetMs: offset, buf: pcm16 });
           if (preRollRef.current.length > PRE_ROLL_CHUNKS) {
             preRollRef.current.shift();
@@ -188,7 +199,7 @@ export function useAudioCapture({
           onnxWASMBasePath: "/audio/",
           onSpeechStart: () => {
             sileroSpeechRef.current = true;
-            setIsSpeechActive(true);
+            updateSpeechActive(true);
           },
           onSpeechEnd: () => {
             sileroSpeechRef.current = false;
@@ -214,17 +225,18 @@ export function useAudioCapture({
       await acquireWakeLock();
 
       timerRef.current = setInterval(() => {
+        if (isPausedRef.current) return;
         const nowMs = currentOffsetMs();
         setElapsedMs(nowMs);
         setDurationMs(nowMs);
-      }, 250);
+      }, 1000);
     } catch (err) {
       await teardownMedia();
       setMicError(
         err instanceof Error ? err.message : "Could not access microphone"
       );
     }
-  }, [acquireWakeLock, currentOffsetMs, onSpeechChunk, setDurationMs, teardownMedia]);
+  }, [acquireWakeLock, currentOffsetMs, setDurationMs, teardownMedia, updateSpeechActive]);
 
   const pause = useCallback(async () => {
     if (!isRecordingRef.current || isPausedRef.current) return;
@@ -233,11 +245,12 @@ export function useAudioCapture({
     isPausedRef.current = true;
     setIsPaused(true);
     setElapsedMs(accumulatedMsRef.current);
-    setMicLevel(0);
-    setIsSpeechActive(false);
+    setDurationMs(accumulatedMsRef.current);
+    micLevelRef.current = 0;
+    updateSpeechActive(false);
     vadInstanceRef.current?.pause?.();
     await releaseWakeLock();
-  }, [currentOffsetMs, releaseWakeLock]);
+  }, [currentOffsetMs, releaseWakeLock, setDurationMs, updateSpeechActive]);
 
   const resume = useCallback(async () => {
     if (!isRecordingRef.current || !isPausedRef.current) return;
@@ -273,7 +286,7 @@ export function useAudioCapture({
     isPaused,
     isSpeechActive,
     vadEngine,
-    micLevel,
+    micLevelRef,
     elapsedMs,
     micError,
     currentOffsetMs,

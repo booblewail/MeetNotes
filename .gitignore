@@ -36,3 +36,5 @@ yarn-error.log*
 *.sqlite
 *.sqlite3
 backup-*.sql.gz
+.neon
+node_modules/

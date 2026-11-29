@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef } from "react";
-import { getStoredToken, getWsBaseUrl } from "@/lib/api";
+import { ensureFreshToken, getWsBaseUrl } from "@/lib/api";
 import {
   countBufferedChunks,
   drainSessionChunks,
@@ -66,10 +66,10 @@ export function useSessionSocket(sessionId: string | null, enabled = true) {
     unmountedRef.current = false;
     if (!sessionId || !enabled) return;
 
-    const connect = () => {
+    const connect = async () => {
       if (unmountedRef.current) return;
-      const token = getStoredToken();
-      if (!token) return;
+      const token = await ensureFreshToken();
+      if (!token || unmountedRef.current) return;
 
       const url = `${getWsBaseUrl()}/ws/sessions/${sessionId}?token=${encodeURIComponent(token)}`;
       const ws = new WebSocket(url);
@@ -102,7 +102,7 @@ export function useSessionSocket(sessionId: string | null, enabled = true) {
         if (status === "completed") return;
         const delayMs = Math.min(15000, 1000 * 2 ** attemptRef.current);
         attemptRef.current += 1;
-        reconnectTimerRef.current = setTimeout(connect, delayMs);
+        reconnectTimerRef.current = setTimeout(() => void connect(), delayMs);
       };
 
       ws.onerror = () => {
@@ -110,7 +110,7 @@ export function useSessionSocket(sessionId: string | null, enabled = true) {
       };
     };
 
-    connect();
+    void connect();
     void countBufferedChunks(sessionId).then(setBufferedChunkCount);
 
     return () => {

@@ -11,6 +11,7 @@
     "postinstall": "node scripts/sync-audio-assets.mjs"
   },
   "dependencies": {
+    "@neon/auth": "^0.8.2",
     "@ricky0123/vad-web": "^0.0.22",
     "idb": "^8.0.1",
     "lucide-react": "^0.468.0",

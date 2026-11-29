@@ -12,9 +12,9 @@ from fastapi import (
     status,
 )
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, load_only, selectinload
 
 from app.api.deps import get_current_user
 from app.api.serializers import (
@@ -23,10 +23,15 @@ from app.api.serializers import (
     serialize_speaker,
 )
 from app.core.database import get_db
+from app.core.rate_limit import rate_limit
 from app.core.redis import broker
 from app.models import (
+    ActionItem,
+    AgendaSection,
+    NoteBlock,
     Session,
     SessionSpeaker,
+    TranscriptSegment,
     User,
 )
 from app.schemas.api_schemas import (
@@ -60,6 +65,45 @@ from app.services.storage import audio_storage
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 
 
+async def _ensure_session_owned(
+    session_id: str, user_id: str, db: AsyncSession
+) -> None:
+    result = await db.execute(
+        select(Session.id).where(
+            Session.id == session_id, Session.user_id == user_id
+        )
+    )
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+        )
+
+
+async def _get_owned_session(
+    session_id: str,
+    user_id: str,
+    db: AsyncSession,
+    *,
+    audio_only: bool = False,
+) -> Session:
+    stmt = select(Session).where(
+        Session.id == session_id, Session.user_id == user_id
+    )
+    if audio_only:
+        stmt = stmt.options(
+            load_only(Session.id, Session.audio_s3_key, Session.audio_expires_at)
+        )
+    else:
+        stmt = stmt.options(defer(Session.summary_embedding))
+    result = await db.execute(stmt)
+    session = result.scalar_one_or_none()
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+        )
+    return session
+
+
 async def _load_full_session(
     session_id: str, user_id: str, db: AsyncSession
 ) -> Session:
@@ -67,9 +111,12 @@ async def _load_full_session(
         select(Session)
         .where(Session.id == session_id, Session.user_id == user_id)
         .options(
+            defer(Session.summary_embedding),
             selectinload(Session.speakers),
-            selectinload(Session.segments),
-            selectinload(Session.sections),
+            selectinload(
+                Session.segments.and_(TranscriptSegment.is_redacted.is_(False))
+            ),
+            selectinload(Session.sections).defer(AgendaSection.embedding),
             selectinload(Session.blocks),
             selectinload(Session.action_items),
         )
@@ -83,23 +130,120 @@ async def _load_full_session(
     return session
 
 
+def _parse_byte_range(range_header: str, total_len: int) -> tuple[int, int] | None:
+    """Parse an HTTP Range: bytes=... header into inclusive (start, end) offsets."""
+    if total_len <= 0 or not range_header.startswith("bytes="):
+        return None
+    spec = range_header[len("bytes=") :].split(",")[0].strip()
+    if "-" not in spec:
+        return None
+    start_s, _, end_s = spec.partition("-")
+    start_s = start_s.strip()
+    end_s = end_s.strip()
+    if not start_s and not end_s:
+        return None
+    try:
+        if not start_s:
+            suffix_len = int(end_s)
+            if suffix_len <= 0:
+                return None
+            start = max(0, total_len - suffix_len)
+            end = total_len - 1
+            return start, end
+        start = int(start_s)
+        if start < 0 or start >= total_len:
+            return None
+        end = int(end_s) if end_s else total_len - 1
+        if end < start:
+            return None
+        return start, min(end, total_len - 1)
+    except ValueError:
+        return None
+
+
 @router.get("", response_model=list[SessionSummaryResponse])
 async def list_sessions(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[SessionSummaryResponse]:
+    decision_count_sq = (
+        select(func.count(NoteBlock.id))
+        .where(
+            NoteBlock.session_id == Session.id,
+            NoteBlock.block_type == "decision",
+        )
+        .correlate(Session)
+        .scalar_subquery()
+    )
+    action_count_sq = (
+        select(func.count(ActionItem.id))
+        .where(ActionItem.session_id == Session.id)
+        .correlate(Session)
+        .scalar_subquery()
+    )
     result = await db.execute(
-        select(Session)
+        select(
+            Session,
+            decision_count_sq.label("decision_count"),
+            action_count_sq.label("action_item_count"),
+        )
         .where(Session.user_id == current_user.id)
         .options(
-            selectinload(Session.sections),
-            selectinload(Session.blocks),
-            selectinload(Session.action_items),
+            defer(Session.summary_embedding),
+            defer(Session.pinned_moments),
         )
-        .order_by(Session.created_at.desc())
+        .order_by(Session.created_at.desc(), Session.id.desc())
+        .limit(limit)
+        .offset(offset)
     )
-    sessions = result.scalars().all()
-    return [serialize_session_summary(s) for s in sessions]
+    rows = result.all()
+    if not rows:
+        return []
+
+    session_ids = [row[0].id for row in rows]
+    ranked_sections = (
+        select(
+            AgendaSection.session_id.label("session_id"),
+            AgendaSection.title.label("title"),
+            AgendaSection.order_index.label("order_index"),
+            AgendaSection.start_ms.label("start_ms"),
+            func.row_number()
+            .over(
+                partition_by=AgendaSection.session_id,
+                order_by=(
+                    AgendaSection.order_index.asc(),
+                    AgendaSection.start_ms.asc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .where(AgendaSection.session_id.in_(session_ids))
+        .subquery()
+    )
+    sec_res = await db.execute(
+        select(ranked_sections.c.session_id, ranked_sections.c.title)
+        .where(ranked_sections.c.rn <= 4)
+        .order_by(
+            ranked_sections.c.session_id,
+            ranked_sections.c.order_index.asc(),
+            ranked_sections.c.start_ms.asc(),
+        )
+    )
+    previews_by_session: dict[str, list[str]] = {}
+    for sid, sec_title in sec_res.all():
+        previews_by_session.setdefault(sid, []).append(sec_title)
+
+    return [
+        serialize_session_summary(
+            sess,
+            agenda_preview=previews_by_session.get(sess.id, []),
+            decision_count=int(decision_cnt or 0),
+            action_item_count=int(action_cnt or 0),
+        )
+        for sess, decision_cnt, action_cnt in rows
+    ]
 
 
 @router.post(
@@ -140,7 +284,7 @@ async def update_session(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> SessionDetailResponse:
-    session = await _load_full_session(session_id, current_user.id, db)
+    session = await _get_owned_session(session_id, current_user.id, db)
     if payload.title is not None:
         session.title = payload.title.strip() or session.title
     if payload.executive_summary is not None:
@@ -158,16 +302,9 @@ async def delete_session(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    result = await db.execute(
-        select(Session).where(
-            Session.id == session_id, Session.user_id == current_user.id
-        )
+    session = await _get_owned_session(
+        session_id, current_user.id, db, audio_only=True
     )
-    session = result.scalar_one_or_none()
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
-        )
     s3_key = session.audio_s3_key
     await db.delete(session)
     await db.commit()
@@ -187,7 +324,7 @@ async def rename_speaker(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> SpeakerPayload:
-    await _load_full_session(session_id, current_user.id, db)
+    await _ensure_session_owned(session_id, current_user.id, db)
     res = await db.execute(
         select(SessionSpeaker).where(
             SessionSpeaker.id == speaker_id,
@@ -217,16 +354,7 @@ async def pin_moment(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> PinnedMomentPayload:
-    result = await db.execute(
-        select(Session).where(
-            Session.id == session_id, Session.user_id == current_user.id
-        )
-    )
-    session = result.scalar_one_or_none()
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
-        )
+    session = await _get_owned_session(session_id, current_user.id, db)
     moment = PinnedMomentPayload(
         offset_ms=payload.offset_ms,
         label=payload.label.strip() if payload.label else None,
@@ -250,7 +378,7 @@ async def redact_window(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> SessionRedactedEvent:
-    await _load_full_session(session_id, current_user.id, db)
+    await _ensure_session_owned(session_id, current_user.id, db)
     event = await redact_session_window(
         db=db,
         session_id=session_id,
@@ -268,7 +396,7 @@ async def stop_session(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> SessionDetailResponse:
-    session = await _load_full_session(session_id, current_user.id, db)
+    session = await _get_owned_session(session_id, current_user.id, db)
     if session.status in ("created", "recording", "paused"):
         session.status = "processing"
         await persist_session_audio_from_spool(db, session)
@@ -294,7 +422,9 @@ async def get_session_audio_url(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> AudioUrlResponse:
-    session = await _load_full_session(session_id, current_user.id, db)
+    session = await _get_owned_session(
+        session_id, current_user.id, db, audio_only=True
+    )
     if not session.audio_s3_key:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -328,52 +458,69 @@ async def stream_session_audio(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    session = await _load_full_session(session_id, current_user.id, db)
+    session = await _get_owned_session(
+        session_id, current_user.id, db, audio_only=True
+    )
     if not session.audio_s3_key:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Audio is not stored for this session",
         )
-    data = await audio_storage.get_audio_bytes(session.audio_s3_key, session_id)
-    if data is None:
+    total_len = await audio_storage.get_audio_size(session.audio_s3_key, session_id)
+    if total_len is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Audio file not found"
         )
 
-    total_len = len(data)
     range_header = request.headers.get("range")
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": "audio/wav",
         "Cache-Control": "private, max-age=300",
     }
-    if range_header and range_header.startswith("bytes="):
-        spec = range_header.replace("bytes=", "").split(",")[0].strip()
-        start_s, _, end_s = spec.partition("-")
-        start = int(start_s) if start_s else 0
-        end = int(end_s) if end_s else total_len - 1
-        start = max(0, min(start, total_len - 1))
-        end = max(start, min(end, total_len - 1))
-        chunk = data[start : end + 1]
+
+    is_range = bool(range_header and range_header.startswith("bytes="))
+    if is_range:
+        assert range_header is not None
+        parsed = _parse_byte_range(range_header, total_len)
+        if parsed is None:
+            return Response(
+                status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
+                headers={"Content-Range": f"bytes */{total_len}"},
+            )
+        start, end = parsed
         headers["Content-Range"] = f"bytes {start}-{end}/{total_len}"
-        headers["Content-Length"] = str(len(chunk))
-        return Response(
-            content=chunk,
-            status_code=status.HTTP_206_PARTIAL_CONTENT,
-            headers=headers,
-            media_type="audio/wav",
+        headers["Content-Length"] = str(end - start + 1)
+    else:
+        start = 0
+        end = total_len - 1
+        headers["Content-Length"] = str(total_len)
+
+    stream = await audio_storage.open_audio_range(
+        session.audio_s3_key,
+        start=start,
+        end=end,
+        session_id=session_id,
+        use_range_header=is_range,
+    )
+    if stream is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Audio file not found"
         )
 
-    headers["Content-Length"] = str(total_len)
     return StreamingResponse(
-        iter([data]),
-        status_code=status.HTTP_200_OK,
+        stream,
+        status_code=status.HTTP_206_PARTIAL_CONTENT if is_range else status.HTTP_200_OK,
         headers=headers,
         media_type="audio/wav",
     )
 
 
-@router.post("/{session_id}/export", response_model=ExportResponse)
+@router.post(
+    "/{session_id}/export",
+    response_model=ExportResponse,
+    dependencies=[rate_limit("session_export", max_requests=20)],
+)
 async def export_session(
     session_id: str,
     payload: ExportRequest,

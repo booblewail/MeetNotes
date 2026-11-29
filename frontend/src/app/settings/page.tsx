@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, Check, Plus, Trash2 } from "lucide-react";
 import { AppHeader } from "@/components/AppHeader";
-import { ApiError, api, getStoredToken } from "@/lib/api";
+import { ApiError, api, ensureFreshToken } from "@/lib/api";
 import type { AudioRetentionPolicy, GlossaryTerm, User } from "@/lib/types";
 
 const RETENTION_OPTIONS: Array<{
@@ -46,13 +46,12 @@ export default function SettingsPage() {
   const [addingTerm, setAddingTerm] = useState(false);
 
   useEffect(() => {
-    const token = getStoredToken();
-    if (!token) {
-      router.replace("/login");
-      return;
-    }
-
     const load = async () => {
+      const token = await ensureFreshToken();
+      if (!token) {
+        router.replace("/login");
+        return;
+      }
       try {
         const [me, glossary] = await Promise.all([
           api.getMe(),

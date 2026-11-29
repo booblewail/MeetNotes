@@ -173,6 +173,50 @@ describe("MeetNotes Frontend Core", () => {
     });
     assert.equal(useSessionStore.getState().segments.length, 0);
     assert.equal(useSessionStore.getState().blocks.length, 0);
+    assert.equal(useSessionStore.getState().segmentStartMsById["seg-1"], undefined);
+  });
+
+  it("tracks segmentStartMsById across transcript updates and speaker renames without churn", () => {
+    const store = useSessionStore.getState();
+    store.applyServerEvent({
+      type: "transcript.final",
+      session_id: "s1",
+      speaker: {
+        id: "sp-1",
+        session_id: "s1",
+        diarization_index: 0,
+        display_name: "Speaker 1",
+        color_hex: "#3B82F6",
+      },
+      segment: {
+        id: "seg-1",
+        session_id: "s1",
+        speaker_id: "sp-1",
+        speaker_label: "Speaker 1",
+        speaker_color: "#3B82F6",
+        text: "Hello world",
+        start_ms: 4200,
+        end_ms: 5200,
+        confidence: 0.95,
+        has_low_confidence: false,
+        is_redacted: false,
+        words: [],
+      },
+    });
+
+    const mapBeforeRename = useSessionStore.getState().segmentStartMsById;
+    assert.equal(mapBeforeRename["seg-1"], 4200);
+
+    store.applySpeakerLocal({
+      id: "sp-1",
+      session_id: "s1",
+      diarization_index: 0,
+      display_name: "Alice",
+      color_hex: "#3B82F6",
+    });
+
+    assert.equal(useSessionStore.getState().segmentStartMsById, mapBeforeRename);
+    assert.equal(useSessionStore.getState().segments[0].speaker_label, "Alice");
   });
 
   it("parses and toggles Notion-style inline formatting tokens safely", () => {

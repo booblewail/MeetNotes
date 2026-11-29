@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -62,6 +62,86 @@ const DEMO_UTTERANCES: Array<{
   },
 ];
 
+const MIC_BAR_COUNT = 8;
+
+const MicLevelMeter = memo(function MicLevelMeter({
+  active,
+  micLevelRef,
+}: {
+  active: boolean;
+  micLevelRef: RefObject<number>;
+}) {
+  const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const prevMaskRef = useRef(0);
+
+  useEffect(() => {
+    const resetBars = () => {
+      if (prevMaskRef.current === 0) return;
+      prevMaskRef.current = 0;
+      for (let i = 0; i < MIC_BAR_COUNT; i += 1) {
+        const el = barRefs.current[i];
+        if (!el) continue;
+        el.classList.remove("bg-emerald-500");
+        el.classList.add("bg-border-strong");
+      }
+    };
+
+    if (!active) {
+      resetBars();
+      return;
+    }
+
+    let rafId = 0;
+    const tick = () => {
+      const level = micLevelRef.current ?? 0;
+      let nextMask = 0;
+      for (let i = 0; i < MIC_BAR_COUNT; i += 1) {
+        const threshold = ((i + 1) / MIC_BAR_COUNT) * 0.7;
+        if (level >= threshold) {
+          nextMask |= 1 << i;
+        }
+      }
+      if (nextMask !== prevMaskRef.current) {
+        const changed = nextMask ^ prevMaskRef.current;
+        prevMaskRef.current = nextMask;
+        for (let i = 0; i < MIC_BAR_COUNT; i += 1) {
+          if ((changed & (1 << i)) === 0) continue;
+          const el = barRefs.current[i];
+          if (!el) continue;
+          const barActive = (nextMask & (1 << i)) !== 0;
+          el.classList.toggle("bg-emerald-500", barActive);
+          el.classList.toggle("bg-border-strong", !barActive);
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+      resetBars();
+    };
+  }, [active, micLevelRef]);
+
+  return (
+    <div
+      className="hidden sm:flex items-end gap-0.5 h-3.5"
+      aria-label="Microphone input level"
+    >
+      {Array.from({ length: MIC_BAR_COUNT }, (_, i) => (
+        <span
+          key={i}
+          ref={(el) => {
+            barRefs.current[i] = el;
+          }}
+          className="w-0.5 rounded-full bg-border-strong transition-colors"
+          style={{ height: `${35 + (i % 4) * 18}%` }}
+        />
+      ))}
+    </div>
+  );
+});
+
 export function RecordingBar({
   sessionId,
   sendAudioChunk,
@@ -80,12 +160,19 @@ export function RecordingBar({
   const [redacting, setRedacting] = useState(false);
   const redactDialogRef = useRef<HTMLDialogElement | null>(null);
 
+  const handleSpeechChunk = useCallback(
+    (offsetMs: number, buf: ArrayBuffer) => {
+      void sendAudioChunk(offsetMs, buf);
+    },
+    [sendAudioChunk]
+  );
+
   const {
     isRecording,
     isPaused,
     isSpeechActive,
     vadEngine,
-    micLevel,
+    micLevelRef,
     elapsedMs,
     micError,
     currentOffsetMs,
@@ -95,9 +182,7 @@ export function RecordingBar({
     stop,
   } = useAudioCapture({
     initialElapsedMs: durationMs,
-    onSpeechChunk: (offsetMs, buf) => {
-      void sendAudioChunk(offsetMs, buf);
-    },
+    onSpeechChunk: handleSpeechChunk,
   });
 
   const handlePinMoment = useCallback(async () => {
@@ -211,10 +296,6 @@ export function RecordingBar({
   };
 
   const displayMs = isRecording ? elapsedMs : durationMs;
-  const barLevels = Array.from({ length: 8 }, (_, idx) => {
-    const threshold = (idx + 1) / 8;
-    return isRecording && !isPaused && micLevel >= threshold * 0.7;
-  });
 
   return (
     <>
@@ -300,20 +381,10 @@ export function RecordingBar({
                 />
                 <span>{formatOffsetMs(displayMs)}</span>
 
-                <div
-                  className="hidden sm:flex items-end gap-0.5 h-3.5"
-                  aria-label="Microphone input level"
-                >
-                  {barLevels.map((active, i) => (
-                    <span
-                      key={i}
-                      className={`w-0.5 rounded-full transition-colors ${
-                        active ? "bg-emerald-500" : "bg-border-strong"
-                      }`}
-                      style={{ height: `${35 + (i % 4) * 18}%` }}
-                    />
-                  ))}
-                </div>
+                <MicLevelMeter
+                  active={isRecording && !isPaused}
+                  micLevelRef={micLevelRef}
+                />
               </div>
             </div>
 

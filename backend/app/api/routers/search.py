@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_user
 from app.core.database import get_db
+from app.core.rate_limit import rate_limit
 from app.models import AgendaSection, NoteBlock, Session, User
 from app.schemas.api_schemas import SearchHitResponse, SearchResponse
 from app.services.embeddings import cosine_similarity, embed_query
@@ -29,7 +30,11 @@ def _keyword_score(query_tokens: list[str], hay_text: str) -> float:
     return (hits / len(query_tokens)) + bonus
 
 
-@router.get("", response_model=SearchResponse)
+@router.get(
+    "",
+    response_model=SearchResponse,
+    dependencies=[rate_limit("search", max_requests=60)],
+)
 async def hybrid_search(
     q: str = Query(..., min_length=1, max_length=300),
     limit: int = Query(default=12, ge=1, le=50),
@@ -43,11 +48,94 @@ async def hybrid_search(
     dialect_name = db.bind.dialect.name if db.bind is not None else "sqlite"
 
     if dialect_name == "postgresql":
-        # Native PostgreSQL FTS + pgvector cosine distance combined via Reciprocal Rank Fusion
+        # Native PostgreSQL GIN FTS + pgvector HNSW cosine distance combined via Reciprocal Rank Fusion
         vec_literal = "[" + ",".join(f"{v:.6f}" for v in query_vec) + "]"
         sql = text(
             """
-            WITH section_docs AS (
+            WITH kw_raw AS (
+                SELECT
+                    sec.id AS section_id,
+                    ts_rank_cd(
+                        to_tsvector('english', coalesce(sec.title, '')),
+                        websearch_to_tsquery('english', :q)
+                    ) AS kw_score
+                FROM agenda_sections sec
+                JOIN sessions s ON s.id = sec.session_id
+                WHERE s.user_id = :user_id
+                  AND to_tsvector('english', coalesce(sec.title, '')) @@ websearch_to_tsquery('english', :q)
+
+                UNION ALL
+
+                SELECT
+                    nb.section_id AS section_id,
+                    ts_rank_cd(
+                        to_tsvector('english', coalesce(nb.content, '')),
+                        websearch_to_tsquery('english', :q)
+                    ) AS kw_score
+                FROM note_blocks nb
+                JOIN sessions s ON s.id = nb.session_id
+                WHERE s.user_id = :user_id
+                  AND nb.section_id IS NOT NULL
+                  AND to_tsvector('english', coalesce(nb.content, '')) @@ websearch_to_tsquery('english', :q)
+
+                UNION ALL
+
+                SELECT
+                    sec.id AS section_id,
+                    0.5 * ts_rank_cd(
+                        to_tsvector('english', coalesce(s.title, '') || ' ' || coalesce(s.executive_summary, '')),
+                        websearch_to_tsquery('english', :q)
+                    ) AS kw_score
+                FROM sessions s
+                JOIN agenda_sections sec ON sec.session_id = s.id
+                WHERE s.user_id = :user_id
+                  AND to_tsvector('english', coalesce(s.title, '') || ' ' || coalesce(s.executive_summary, '')) @@ websearch_to_tsquery('english', :q)
+            ),
+            kw_agg AS (
+                SELECT
+                    section_id,
+                    SUM(kw_score) AS total_kw_score
+                FROM kw_raw
+                GROUP BY section_id
+                ORDER BY total_kw_score DESC
+                LIMIT 50
+            ),
+            kw AS (
+                SELECT
+                    section_id,
+                    ROW_NUMBER() OVER (ORDER BY total_kw_score DESC) AS kw_rank
+                FROM kw_agg
+            ),
+            sem_candidates AS (
+                SELECT
+                    sec.id AS section_id,
+                    sec.embedding <=> CAST(:vec AS vector) AS dist
+                FROM agenda_sections sec
+                JOIN sessions s ON s.id = sec.session_id
+                WHERE s.user_id = :user_id
+                  AND sec.embedding IS NOT NULL
+                ORDER BY sec.embedding <=> CAST(:vec AS vector) ASC
+                LIMIT 50
+            ),
+            sem AS (
+                SELECT
+                    section_id,
+                    ROW_NUMBER() OVER (ORDER BY dist ASC) AS sem_rank
+                FROM sem_candidates
+            ),
+            fused AS (
+                SELECT
+                    COALESCE(kw.section_id, sem.section_id) AS section_id,
+                    kw.kw_rank,
+                    sem.sem_rank,
+                    (
+                        COALESCE(1.0 / (60.0 + kw.kw_rank), 0.0) +
+                        COALESCE(1.0 / (60.0 + sem.sem_rank), 0.0)
+                    ) AS rrf_score
+                FROM kw
+                FULL OUTER JOIN sem ON sem.section_id = kw.section_id
+            ),
+            top_hits AS (
                 SELECT
                     'section' AS kind,
                     s.id AS session_id,
@@ -56,53 +144,41 @@ async def hybrid_search(
                     sec.title AS section_title,
                     sec.start_ms AS start_ms,
                     s.created_at AS created_at,
-                    coalesce(sec.title, '') || ' ' || coalesce(string_agg(nb.content, ' '), '') AS doc_text,
-                    coalesce(substring(string_agg(nb.content, ' • ') from 1 for 220), sec.title) AS snippet,
-                    sec.embedding AS vec
-                FROM agenda_sections sec
+                    f.kw_rank,
+                    f.sem_rank,
+                    f.rrf_score
+                FROM fused f
+                JOIN agenda_sections sec ON sec.id = f.section_id
                 JOIN sessions s ON s.id = sec.session_id
-                LEFT JOIN note_blocks nb ON nb.section_id = sec.id
-                WHERE s.user_id = :user_id
-                GROUP BY s.id, s.title, sec.id, sec.title, sec.start_ms, s.created_at, sec.embedding
-            ),
-            kw AS (
-                SELECT
-                    section_id,
-                    ROW_NUMBER() OVER (
-                        ORDER BY ts_rank_cd(to_tsvector('english', doc_text), websearch_to_tsquery('english', :q)) DESC
-                    ) AS kw_rank
-                FROM section_docs
-                WHERE to_tsvector('english', doc_text) @@ websearch_to_tsquery('english', :q)
-                   OR doc_text ILIKE :ilike_q
-            ),
-            sem AS (
-                SELECT
-                    section_id,
-                    ROW_NUMBER() OVER (ORDER BY vec <=> CAST(:vec AS vector) ASC) AS sem_rank
-                FROM section_docs
-                WHERE vec IS NOT NULL
+                ORDER BY f.rrf_score DESC, s.created_at DESC
+                LIMIT :limit
             )
             SELECT
-                d.kind,
-                d.session_id,
-                d.session_title,
-                d.section_id,
-                d.section_title,
-                d.start_ms,
-                d.snippet,
-                d.created_at,
-                kw.kw_rank,
-                sem.sem_rank,
-                (
-                    COALESCE(1.0 / (60.0 + kw.kw_rank), 0.0) +
-                    COALESCE(1.0 / (60.0 + sem.sem_rank), 0.0)
-                ) AS rrf_score
-            FROM section_docs d
-            LEFT JOIN kw ON kw.section_id = d.section_id
-            LEFT JOIN sem ON sem.section_id = d.section_id
-            WHERE kw.kw_rank IS NOT NULL OR sem.sem_rank IS NOT NULL
-            ORDER BY rrf_score DESC, d.created_at DESC
-            LIMIT :limit
+                top.kind,
+                top.session_id,
+                top.session_title,
+                top.section_id,
+                top.section_title,
+                top.start_ms,
+                COALESCE(
+                    (
+                        SELECT substring(string_agg(sub.content, ' • ') from 1 for 220)
+                        FROM (
+                            SELECT nb.content
+                            FROM note_blocks nb
+                            WHERE nb.section_id = top.section_id
+                            ORDER BY nb.order_index ASC, nb.created_at ASC
+                            LIMIT 4
+                        ) sub
+                    ),
+                    top.section_title
+                ) AS snippet,
+                top.created_at,
+                top.kw_rank,
+                top.sem_rank,
+                top.rrf_score
+            FROM top_hits top
+            ORDER BY top.rrf_score DESC, top.created_at DESC
             """
         )
         rows = (
@@ -111,7 +187,6 @@ async def hybrid_search(
                 {
                     "user_id": current_user.id,
                     "q": query,
-                    "ilike_q": f"%{query}%",
                     "vec": vec_literal,
                     "limit": limit,
                 },

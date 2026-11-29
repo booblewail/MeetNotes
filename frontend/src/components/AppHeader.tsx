@@ -3,14 +3,23 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { LogOut, Settings } from "lucide-react";
-import { setStoredToken } from "@/lib/api";
+import { isNeonAuthEnabled, setStoredToken } from "@/lib/api";
+import { authClient } from "@/lib/auth/client";
 
 export function AppHeader({ userEmail }: { userEmail?: string }) {
   const router = useRouter();
 
-  const handleSignOut = () => {
-    setStoredToken(null);
-    router.push("/login");
+  const handleSignOut = async () => {
+    try {
+      if (isNeonAuthEnabled()) {
+        await authClient.signOut();
+      }
+    } catch {
+      // Clear local session state even if network call fails
+    } finally {
+      setStoredToken(null);
+      router.push("/login");
+    }
   };
 
   return (
@@ -49,7 +58,7 @@ export function AppHeader({ userEmail }: { userEmail?: string }) {
           </Link>
           <button
             type="button"
-            onClick={handleSignOut}
+            onClick={() => void handleSignOut()}
             className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full px-3 text-xs font-medium text-ink-muted hover:bg-surface-muted hover:text-ink"
           >
             <LogOut className="h-3.5 w-3.5" aria-hidden="true" />

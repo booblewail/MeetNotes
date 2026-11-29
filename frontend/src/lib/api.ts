@@ -53,6 +53,50 @@ export function setStoredToken(token: string | null): void {
   }
 }
 
+export function isNeonAuthEnabled(): boolean {
+  return process.env.NEXT_PUBLIC_NEON_AUTH_ENABLED !== "false";
+}
+
+function isTokenFresh(token: string, minRemainingSeconds = 60): boolean {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return false;
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const decoded = JSON.parse(atob(padded)) as { exp?: number };
+    if (typeof decoded.exp !== "number") return true;
+    return decoded.exp - Date.now() / 1000 > minRemainingSeconds;
+  } catch {
+    return false;
+  }
+}
+
+export async function ensureFreshToken(
+  forceRefresh = false
+): Promise<string | null> {
+  const existing = getStoredToken();
+  if (!forceRefresh && existing && isTokenFresh(existing)) {
+    return existing;
+  }
+  if (typeof window === "undefined" || !isNeonAuthEnabled()) {
+    return existing;
+  }
+  try {
+    const { authClient } = await import("./auth/client");
+    const { data, error } = await authClient.token();
+    if (!error && data?.token) {
+      setStoredToken(data.token);
+      return data.token;
+    }
+  } catch {
+    // Ignore client token fetch failures; caller handles null/401
+  }
+  if (!forceRefresh && existing && isTokenFresh(existing, 0)) {
+    return existing;
+  }
+  return null;
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -61,11 +105,11 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(
+async function performFetch(
   path: string,
-  options: RequestInit = {}
-): Promise<T> {
-  const token = getStoredToken();
+  options: RequestInit,
+  token: string | null
+): Promise<Response> {
   const headers = new Headers(options.headers || {});
   if (
     options.body &&
@@ -77,11 +121,25 @@ async function request<T>(
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-
-  const res = await fetch(`${getApiBaseUrl()}${path}`, {
+  return fetch(`${getApiBaseUrl()}${path}`, {
     ...options,
     headers,
   });
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const token = await ensureFreshToken(false);
+  let res = await performFetch(path, options, token);
+
+  if (res.status === 401 && typeof window !== "undefined" && isNeonAuthEnabled()) {
+    const refreshed = await ensureFreshToken(true);
+    if (refreshed && refreshed !== token) {
+      res = await performFetch(path, options, refreshed);
+    }
+  }
 
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
@@ -130,8 +188,12 @@ export const api = {
   },
 
   // Sessions
-  listSessions() {
-    return request<SessionSummary[]>("/sessions");
+  listSessions(limit = 50, offset = 0) {
+    const qs = new URLSearchParams({
+      limit: String(limit),
+      offset: String(offset),
+    });
+    return request<SessionSummary[]>(`/sessions?${qs.toString()}`);
   },
   createSession(payload: {
     title?: string;

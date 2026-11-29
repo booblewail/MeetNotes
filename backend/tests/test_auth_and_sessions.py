@@ -119,16 +119,27 @@ async def test_session_crud_glossary_and_exports(
 def test_normalize_async_database_url_for_neon_and_render() -> None:
     from app.core.database import normalize_async_database_url
 
-    neon_url = (
+    neon_pooler_url = (
+        "postgresql://neondb_owner:secret%40pass@ep-cool-rain-123-pooler.aws.neon.tech/neondb"
+        "?sslmode=require&channel_binding=require"
+    )
+    clean_pooler, args_pooler = normalize_async_database_url(neon_pooler_url)
+    assert (
+        clean_pooler
+        == "postgresql+asyncpg://neondb_owner:secret%40pass@ep-cool-rain-123-pooler.aws.neon.tech/neondb"
+    )
+    assert args_pooler == {"ssl": "require", "statement_cache_size": 0}
+
+    neon_direct_url = (
         "postgresql://neondb_owner:secret%40pass@ep-cool-rain-123.aws.neon.tech/neondb"
         "?sslmode=require&channel_binding=require"
     )
-    clean_neon, args_neon = normalize_async_database_url(neon_url)
+    clean_direct, args_direct = normalize_async_database_url(neon_direct_url)
     assert (
-        clean_neon
+        clean_direct
         == "postgresql+asyncpg://neondb_owner:secret%40pass@ep-cool-rain-123.aws.neon.tech/neondb"
     )
-    assert args_neon == {"ssl": "require"}
+    assert args_direct == {"ssl": "require"}
 
     render_url = "postgres://user:pass@dpg-xyz.oregon-postgres.render.com/meetnotes?sslmode=verify-full&application_name=api"
     clean_render, args_render = normalize_async_database_url(render_url)
@@ -142,4 +153,58 @@ def test_normalize_async_database_url_for_neon_and_render() -> None:
     clean_sqlite, args_sqlite = normalize_async_database_url(sqlite_url)
     assert clean_sqlite == sqlite_url
     assert args_sqlite == {"check_same_thread": False}
+
+
+@pytest.mark.asyncio
+async def test_neon_auth_eddsa_jwt_verification_and_jit_user_provisioning(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    import jwt
+    from app.core import security
+    from app.core.config import settings
+
+    priv_key = ed25519.Ed25519PrivateKey.generate()
+    pub_key = priv_key.public_key()
+    jwks_url = "https://ep-test.neonauth.c-2.ap-southeast-2.aws.neon.tech/neondb/auth/.well-known/jwks.json"
+    base_url = "https://ep-test.neonauth.c-2.ap-southeast-2.aws.neon.tech/neondb/auth"
+
+    monkeypatch.setattr(settings, "NEON_AUTH_JWKS_URL", jwks_url)
+    monkeypatch.setattr(settings, "NEON_AUTH_BASE_URL", base_url)
+    monkeypatch.setattr(
+        security,
+        "_get_neon_jwk_client",
+        lambda url: SimpleNamespace(
+            get_signing_key_from_jwt=lambda tok: SimpleNamespace(key=pub_key)
+        ),
+    )
+
+    neon_user_id = "neon-user-0001-ed25519"
+    token = jwt.encode(
+        {
+            "sub": neon_user_id,
+            "email": "neon.tester@meetnotes.dev",
+            "name": "Neon Tester",
+            "iss": "https://ep-test.neonauth.c-2.ap-southeast-2.aws.neon.tech",
+        },
+        priv_key,
+        algorithm="EdDSA",
+        headers={"kid": "test-kid-1"},
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+
+    me = await client.get("/auth/me", headers=headers)
+    assert me.status_code == 200
+    me_data = me.json()
+    assert me_data["id"] == neon_user_id
+    assert me_data["email"] == "neon.tester@meetnotes.dev"
+    assert me_data["full_name"] == "Neon Tester"
+
+    sess = await client.post(
+        "/sessions", headers=headers, json={"title": "Neon Auth Session"}
+    )
+    assert sess.status_code == 201
+    assert sess.json()["title"] == "Neon Auth Session"
+
 

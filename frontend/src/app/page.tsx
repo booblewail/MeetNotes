@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Plus, Search, Trash2, X } from "lucide-react";
 import { AppHeader } from "@/components/AppHeader";
-import { ApiError, api, getStoredToken } from "@/lib/api";
+import { ApiError, api, ensureFreshToken } from "@/lib/api";
 import { formatOffsetMs } from "@/lib/markdown";
 import type { SearchHit, SessionSummary, User } from "@/lib/types";
 
@@ -38,13 +38,12 @@ export default function SessionsLibraryPage() {
   const [searchHits, setSearchHits] = useState<SearchHit[] | null>(null);
 
   useEffect(() => {
-    const token = getStoredToken();
-    if (!token) {
-      router.replace("/login");
-      return;
-    }
-
     const load = async () => {
+      const token = await ensureFreshToken();
+      if (!token) {
+        router.replace("/login");
+        return;
+      }
       try {
         const [me, list] = await Promise.all([
           api.getMe(),

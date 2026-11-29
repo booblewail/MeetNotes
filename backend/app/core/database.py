@@ -44,6 +44,9 @@ def normalize_async_database_url(database_url: str) -> tuple[str, dict]:
         else:
             kept_params.append((key, val))
 
+    if "-pooler" in (parts.hostname or ""):
+        connect_args["statement_cache_size"] = 0
+
     clean_url = urlunsplit(parts._replace(query=urlencode(kept_params)))
     return clean_url, connect_args
 

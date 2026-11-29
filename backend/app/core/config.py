@@ -17,7 +17,11 @@ class Settings(BaseSettings):
     DATABASE_URL: str = (
         "postgresql+asyncpg://meetnotes:meetnotes_dev@localhost:5432/meetnotes"
     )
+    DATABASE_URL_UNPOOLED: str | None = None
     REDIS_URL: str = "redis://localhost:6379/0"
+
+    NEON_AUTH_BASE_URL: str | None = None
+    NEON_AUTH_JWKS_URL: str | None = None
 
     JWT_SECRET_KEY: str = "meetnotes-dev-secret-change-in-prod-9f8e7d6c5b4a3210"
     JWT_ALGORITHM: str = "HS256"
@@ -27,7 +31,9 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = "your_gemini_key"
     LLM_FAST_MODEL: str = "gemini-3.5-flash-lite"
     LLM_CONSOLIDATION_MODEL: str = "gemini-4-hydrogen"
+    LLM_CONSOLIDATION_TIMEOUT_MS: int = 25_000
     EMBEDDING_MODEL: str = "gemini-embedding-001"
+    RATE_LIMIT_ENABLED: bool | None = None
 
     S3_ENDPOINT_URL: str = "http://localhost:9000"
     S3_PUBLIC_ENDPOINT_URL: str = "http://localhost:9000"

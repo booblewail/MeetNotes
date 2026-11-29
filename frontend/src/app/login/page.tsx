@@ -3,7 +3,8 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Eye, EyeOff } from "lucide-react";
-import { ApiError, api, setStoredToken } from "@/lib/api";
+import { ApiError, api, isNeonAuthEnabled, setStoredToken } from "@/lib/api";
+import { authClient } from "@/lib/auth/client";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -20,6 +21,34 @@ export default function LoginPage() {
     setError(null);
     setSubmitting(true);
     try {
+      if (isNeonAuthEnabled()) {
+        const result =
+          mode === "login"
+            ? await authClient.signIn.email({ email, password })
+            : await authClient.signUp.email({
+                email,
+                password,
+                name: fullName.trim() || email.split("@")[0],
+              });
+        if (result.error) {
+          setError(
+            result.error.message ||
+              (mode === "login"
+                ? "Invalid email or password."
+                : "Could not create account.")
+          );
+          return;
+        }
+        const { data: tokData, error: tokErr } = await authClient.token();
+        if (tokErr || !tokData?.token) {
+          setError(tokErr?.message || "Failed to obtain session token.");
+          return;
+        }
+        setStoredToken(tokData.token);
+        router.push("/");
+        return;
+      }
+
       const res =
         mode === "login"
           ? await api.login({ email, password })
@@ -28,7 +57,11 @@ export default function LoginPage() {
       router.push("/");
     } catch (err) {
       setError(
-        err instanceof ApiError ? err.message : "Authentication failed."
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+          ? err.message
+          : "Authentication failed."
       );
     } finally {
       setSubmitting(false);
@@ -172,7 +205,7 @@ export default function LoginPage() {
               </button>
             </div>
             <span id="password-hint" className="text-xs text-ink-muted">
-              Minimum 6 characters
+              Minimum 8 characters
             </span>
             <input
               id="password"
@@ -181,7 +214,7 @@ export default function LoginPage() {
               autoComplete={
                 mode === "login" ? "current-password" : "new-password"
               }
-              minLength={6}
+              minLength={8}
               enterKeyHint="done"
               aria-describedby="password-hint"
               required
@@ -190,7 +223,7 @@ export default function LoginPage() {
               className="mn-field min-h-[46px] rounded-xl px-3.5 text-base"
             />
             <div className="field-error-msg">
-              Password must be at least 6 characters.
+              Password must be at least 8 characters.
             </div>
           </div>
 

@@ -22,8 +22,12 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def _get_migration_url() -> str:
+    return (settings.DATABASE_URL_UNPOOLED or "").strip() or settings.DATABASE_URL
+
+
 def run_migrations_offline() -> None:
-    url, _ = normalize_async_database_url(settings.DATABASE_URL)
+    url, _ = normalize_async_database_url(_get_migration_url())
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -41,7 +45,7 @@ def do_run_migrations(connection: Connection) -> None:
 
 
 async def run_async_migrations() -> None:
-    connectable = create_engine_for_url(settings.DATABASE_URL, use_null_pool=True)
+    connectable = create_engine_for_url(_get_migration_url(), use_null_pool=True)
     async with connectable.connect() as connection:
         await connection.run_sync(do_run_migrations)
     await connectable.dispose()

@@ -224,6 +224,18 @@ dialog::backdrop {
   text-underline-offset: 3px;
 }
 
+/* Defer off-screen transcript row layout/paint and isolate on-screen reflow */
+.mn-transcript-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
+}
+
+@supports not (content-visibility: auto) {
+  .mn-transcript-row {
+    contain: layout style paint;
+  }
+}
+
 /* ============================================================================
    Branded Customizable <select> (appearance: base-select + non-supporting fallback)
    ============================================================================ */

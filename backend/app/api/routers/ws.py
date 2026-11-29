@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user_ws
 from app.api.serializers import serialize_segment, serialize_speaker
+from app.core.background import create_tracked_task
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.redis import broker
@@ -229,7 +230,10 @@ async def session_websocket(
                 continue
 
             await _persist_final_stt(session_id, evt)
-            asyncio.create_task(run_pass1_if_ready(session_id, force=False))
+            create_tracked_task(
+                run_pass1_if_ready(session_id, force=False),
+                label=f"pass1:{session_id}",
+            )
 
     async def _ensure_stt_started() -> DeepgramLiveStream | MockLiveStream:
         nonlocal stt_stream, stt_task
@@ -280,7 +284,9 @@ async def session_websocket(
                 if is_paused or not pcm_chunk:
                     continue
                 latest_offset_ms = max(latest_offset_ms, offset_ms)
-                audio_storage.append_pcm_chunk(session_id, offset_ms, pcm_chunk)
+                await asyncio.to_thread(
+                    audio_storage.append_pcm_chunk, session_id, offset_ms, pcm_chunk
+                )
                 stream = await _ensure_stt_started()
                 await stream.send_audio(offset_ms, pcm_chunk)
                 continue
@@ -414,7 +420,12 @@ async def session_websocket(
                         for i in range(num_samples)
                     ),
                 )
-                audio_storage.append_pcm_chunk(session_id, start_ms, pcm_samples.tobytes())
+                await asyncio.to_thread(
+                    audio_storage.append_pcm_chunk,
+                    session_id,
+                    start_ms,
+                    pcm_samples.tobytes(),
+                )
                 await _persist_final_stt(session_id, stt_evt, custom_speaker_name=custom_name)
                 await run_pass1_if_ready(session_id, force=ctrl.force_pass1)
 

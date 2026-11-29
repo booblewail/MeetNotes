@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Bookmark,
@@ -29,6 +29,38 @@ const BLOCK_TYPE_LABEL: Record<BlockType, string | null> = {
   scratchpad: "Note",
 };
 
+const EMPTY_BLOCKS: NoteBlock[] = [];
+
+const CitationChip = memo(function CitationChip({
+  segmentIds,
+  onJump,
+}: {
+  segmentIds: string[];
+  onJump: (segmentIds: string[]) => void;
+}) {
+  const firstStartMs = useSessionStore((s) => {
+    for (const sid of segmentIds) {
+      const ms = s.segmentStartMsById[sid];
+      if (ms !== undefined) return ms;
+    }
+    return null;
+  });
+
+  if (segmentIds.length === 0) return null;
+
+  return (
+    <button
+      type="button"
+      title="Jump to quote in transcript (and play audio if retained)"
+      onClick={() => onJump(segmentIds)}
+      className="inline-flex items-center gap-0.5 rounded-full bg-surface-muted px-2 py-0.5 text-[11px] font-medium tabular-nums text-ink-muted hover:bg-accent-soft hover:text-accent"
+    >
+      <span>{firstStartMs !== null ? formatOffsetMs(firstStartMs) : "Cite"}</span>
+      <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+    </button>
+  );
+});
+
 export function NotesDocument({
   sessionId,
   onJumpToCitation,
@@ -39,7 +71,6 @@ export function NotesDocument({
   const pinnedMoments = useSessionStore((s) => s.pinnedMoments);
   const sections = useSessionStore((s) => s.sections);
   const blocks = useSessionStore((s) => s.blocks);
-  const segments = useSessionStore((s) => s.segments);
   const activeFilter = useSessionStore((s) => s.activeFilter);
   const audioAvailable = useSessionStore((s) => s.audioAvailable);
 
@@ -59,7 +90,41 @@ export function NotesDocument({
   const [editingBlockId, setEditingBlockId] = useState<string | null>(null);
   const [addingInSectionId, setAddingInSectionId] = useState<string | null>(null);
 
-  const segmentTimeMap = new Map(segments.map((seg) => [seg.id, seg.start_ms]));
+  const onJumpToCitationRef = useRef(onJumpToCitation);
+  onJumpToCitationRef.current = onJumpToCitation;
+
+  const handleJumpToCitation = useCallback(
+    (segmentIds: string[]) => {
+      highlightSegments(segmentIds, true);
+      onJumpToCitationRef.current?.();
+    },
+    [highlightSegments]
+  );
+
+  const { blocksBySection, unassignedBlocks } = useMemo(() => {
+    const grouped = new Map<string, NoteBlock[]>();
+    const unassigned: NoteBlock[] = [];
+    for (const b of blocks) {
+      const matches =
+        activeFilter === "all"
+          ? true
+          : activeFilter === "locked"
+          ? b.is_user_edited
+          : b.block_type === activeFilter;
+      if (!matches) continue;
+      if (b.section_id) {
+        const list = grouped.get(b.section_id);
+        if (list) {
+          list.push(b);
+        } else {
+          grouped.set(b.section_id, [b]);
+        }
+      } else {
+        unassigned.push(b);
+      }
+    }
+    return { blocksBySection: grouped, unassignedBlocks: unassigned };
+  }, [blocks, activeFilter]);
 
   const saveTitle = async () => {
     setEditingTitle(false);
@@ -103,23 +168,8 @@ export function NotesDocument({
     await api.deleteBlock(blockId);
   };
 
-  const matchesFilter = (b: NoteBlock) => {
-    if (activeFilter === "all") return true;
-    if (activeFilter === "locked") return b.is_user_edited;
-    return b.block_type === activeFilter;
-  };
-
-  const citeFirstOffset = (segIds: string[]): string | null => {
-    for (const sid of segIds) {
-      const ms = segmentTimeMap.get(sid);
-      if (ms !== undefined) return formatOffsetMs(ms);
-    }
-    return null;
-  };
-
   const renderBlock = (block: NoteBlock) => {
     const isEditing = editingBlockId === block.id;
-    const citeLabel = citeFirstOffset(block.source_segment_ids);
     const typeTag = BLOCK_TYPE_LABEL[block.block_type];
 
     if (isEditing) {
@@ -241,20 +291,10 @@ export function NotesDocument({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            {block.source_segment_ids.length > 0 && (
-              <button
-                type="button"
-                title="Jump to quote in transcript (and play audio if retained)"
-                onClick={() => {
-                  highlightSegments(block.source_segment_ids, true);
-                  onJumpToCitation?.();
-                }}
-                className="inline-flex items-center gap-0.5 rounded-full bg-surface-muted px-2 py-0.5 text-[11px] font-medium tabular-nums text-ink-muted hover:bg-accent-soft hover:text-accent"
-              >
-                <span>{citeLabel ?? "Cite"}</span>
-                <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
-              </button>
-            )}
+            <CitationChip
+              segmentIds={block.source_segment_ids}
+              onJump={handleJumpToCitation}
+            />
 
             <button
               type="button"
@@ -278,10 +318,6 @@ export function NotesDocument({
       </li>
     );
   };
-
-  const unassignedBlocks = blocks.filter(
-    (b) => !b.section_id && matchesFilter(b)
-  );
 
   return (
     <section
@@ -441,9 +477,7 @@ export function NotesDocument({
         {/* Topic Sections */}
         <div className="space-y-7 pt-1">
           {sections.map((sec) => {
-            const secBlocks = blocks.filter(
-              (b) => b.section_id === sec.id && matchesFilter(b)
-            );
+            const secBlocks = blocksBySection.get(sec.id) ?? EMPTY_BLOCKS;
             if (activeFilter !== "all" && secBlocks.length === 0) {
               return null;
             }

@@ -11,13 +11,14 @@ from typing import Literal
 from google.genai import types
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 
 from app.api.serializers import (
     serialize_action_item,
     serialize_block,
     serialize_section,
 )
+from app.core.background import create_tracked_task
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.genai_client import AFC_DISABLED, get_genai_client
@@ -307,10 +308,11 @@ Full Transcript:
 {transcript_text or '(empty transcript)'}
 """
 
-    client = get_genai_client(timeout_ms=45_000)
+    timeout_ms = max(100, int(settings.LLM_CONSOLIDATION_TIMEOUT_MS))
+    client = get_genai_client(timeout_ms=timeout_ms)
     models_to_try = list(
         dict.fromkeys(
-            [settings.LLM_CONSOLIDATION_MODEL, settings.LLM_FAST_MODEL, "gemini-3.6-flash"]
+            [settings.LLM_CONSOLIDATION_MODEL, "gemini-3.6-flash", settings.LLM_FAST_MODEL]
         )
     )
     for model_name in models_to_try:
@@ -337,10 +339,13 @@ Full Transcript:
             ),
         ):
             try:
-                resp = await client.aio.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=cfg,
+                resp = await asyncio.wait_for(
+                    client.aio.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=cfg,
+                    ),
+                    timeout=timeout_ms / 1000.0,
                 )
                 log_gemini_usage("pass2", model_name, resp)
                 if resp.text:
@@ -359,7 +364,12 @@ Full Transcript:
                         model_name,
                     )
                     continue
-                logger.warning("Gemini Pass 2 (%s) failed: %s", model_name, exc)
+                logger.warning(
+                    "Gemini Pass 2 (%s) failed (%s): %s",
+                    model_name,
+                    type(exc).__name__,
+                    exc,
+                )
                 break
 
     return _mock_pass2_consolidation(session, segments, sections, blocks)
@@ -667,7 +677,7 @@ async def enqueue_or_run_consolidation(
             return
         except Exception as exc:
             logger.warning("ARQ enqueue failed (%s); running inline background task", exc)
-    asyncio.create_task(consolidate_session(session_id))
+    create_tracked_task(consolidate_session(session_id), label=f"pass2:{session_id}")
 
 
 async def redact_session_window(
@@ -677,7 +687,11 @@ async def redact_session_window(
     current_offset_ms: int | None = None,
 ) -> SessionRedactedEvent:
     """Redact the last `window_ms` of transcript segments, audio spool/S3, and unedited blocks."""
-    sess_res = await db.execute(select(Session).where(Session.id == session_id))
+    sess_res = await db.execute(
+        select(Session)
+        .where(Session.id == session_id)
+        .options(defer(Session.summary_embedding))
+    )
     session = sess_res.scalar_one()
 
     seg_res = await db.execute(

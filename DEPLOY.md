@@ -8,15 +8,22 @@ You can deploy MeetNotes either on **$0 Free Tiers (Neon + Render + Vercel)** or
 
 > Note: On Render's free tier, the backend sleeps after 15 minutes of inactivity (~30–50s wake-up on the first request), and ephemeral audio uses in-memory Redis (`REDIS_URL=memory://`) + inline Pass 2 consolidation.
 
-### Step 1 — Create Postgres + `pgvector` on Neon
-1. Create a free project at https://neon.tech (choose a region close to your Render region).
-2. Copy the **Connection String** (e.g. `postgresql://user:pass@ep-....aws.neon.tech/neondb?sslmode=require`).
+### Step 1 — Create Postgres + `pgvector` + Neon Auth on Neon
+1. Create a free project at https://neon.tech (choose a region close to your Render region) and enable **Neon Auth** (already declared in [`neon.ts`](./neon.ts)).
+2. Copy both connection strings and your Neon Auth endpoints from the Neon Console (or `neon env pull`):
+   - `DATABASE_URL`: **Pooled** connection string (`...-pooler....aws.neon.tech/neondb?sslmode=require`) for runtime API traffic.
+   - `DATABASE_URL_UNPOOLED`: **Direct** (non-pooler) connection string for `alembic upgrade head` schema migrations.
+   - `NEON_AUTH_BASE_URL`: your Neon Auth URL (e.g. `https://ep-....neonauth.<region>.aws.neon.tech/neondb/auth`).
+   - `NEON_AUTH_JWKS_URL`: `<NEON_AUTH_BASE_URL>/.well-known/jwks.json`.
    - MeetNotes automatically converts `postgresql://` + `sslmode=require` into `asyncpg`-compatible SSL settings and creates `vector`, `pg_trgm`, and indexes on first boot via `alembic upgrade head`.
 
 ### Step 2 — Deploy the Backend on Render (Blueprint)
 1. Go to https://dashboard.render.com → **New +** → **Blueprint** and connect `booblewail/MeetNotes`.
 2. Render reads [`render.yaml`](./render.yaml) and prompts for:
-   - `DATABASE_URL`: paste your Neon connection string
+   - `DATABASE_URL`: paste your **pooled** Neon connection string
+   - `DATABASE_URL_UNPOOLED`: paste your **direct** (unpooled) Neon connection string so `alembic upgrade head` runs directly against Postgres without PgBouncer transaction pooling issues
+   - `NEON_AUTH_BASE_URL`: paste your Neon Auth base URL
+   - `NEON_AUTH_JWKS_URL`: paste your Neon Auth JWKS URL (`<NEON_AUTH_BASE_URL>/.well-known/jwks.json`)
    - `DEEPGRAM_API_KEY`: your Deepgram key
    - `GEMINI_API_KEY`: your Gemini key
    - `CORS_ORIGINS`: leave empty/placeholder for a moment, then update to your Vercel URL once Step 3 finishes
@@ -28,8 +35,16 @@ You can deploy MeetNotes either on **$0 Free Tiers (Neon + Render + Vercel)** or
 3. Add **Environment Variables**:
    - `NEXT_PUBLIC_API_URL` = `https://<your-render-service>.onrender.com`
    - `NEXT_PUBLIC_WS_URL` = `wss://<your-render-service>.onrender.com`
+   - `NEON_AUTH_BASE_URL` = your Neon Auth base URL
+   - `NEON_AUTH_COOKIE_SECRET` = a 32+ character random secret (e.g. `openssl rand -base64 32`) used by `@neon/auth` to sign session cookies
 4. Click **Deploy**.
-5. Once Vercel gives you `https://<your-app>.vercel.app`, go back to **Render → Environment** and set `CORS_ORIGINS` = `https://<your-app>.vercel.app` (this triggers a quick redeploy so browser requests & WebSockets are allowed).
+5. Once Vercel gives you `https://<your-app>.vercel.app`:
+   - Go back to **Render → Environment** and set `CORS_ORIGINS` = `https://<your-app>.vercel.app` (this triggers a quick redeploy so browser requests & WebSockets are allowed).
+   - Add your Vercel domain to Neon Auth's trusted domains allowlist (include `https://`, omit trailing slash; repeat for any custom or preview domains):
+     ```bash
+     neon neon-auth domain add https://<your-app>.vercel.app
+     neon neon-auth domain list
+     ```
 
 *(Optional: Add `S3_ENDPOINT_URL`, `S3_PUBLIC_ENDPOINT_URL`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_BUCKET_NAME`, `S3_REGION=auto` on Render if you want persistent Cloudflare R2 audio playback; otherwise keep session retention set to `delete_after_processing`.)*
 
@@ -69,6 +84,7 @@ cp .env.prod.example .env.prod
 Fill in `.env.prod`:
 - Set `APP_DOMAIN`, `API_DOMAIN`, and `ACME_EMAIL`.
 - Generate `JWT_SECRET_KEY` and `POSTGRES_PASSWORD` (e.g. `openssl rand -hex 32`).
+- (Optional, if pairing with Neon Auth / external Neon Postgres) Set `DATABASE_URL_UNPOOLED`, `NEON_AUTH_BASE_URL`, `NEON_AUTH_JWKS_URL`, and `NEON_AUTH_COOKIE_SECRET`.
 - Set `DEEPGRAM_API_KEY` and `GEMINI_API_KEY`.
 - Set your Cloudflare R2 / S3 `S3_ENDPOINT_URL`, `S3_PUBLIC_ENDPOINT_URL`, `S3_ACCESS_KEY`, and `S3_SECRET_KEY`.
 
