@@ -12,7 +12,9 @@ class Settings(BaseSettings):
     )
 
     APP_NAME: str = "MeetNotes"
+    APP_VERSION: str = "0.2.0"
     ENVIRONMENT: str = "development"
+    SENTRY_DSN: str | None = None
 
     DATABASE_URL: str = (
         "postgresql+asyncpg://meetnotes:meetnotes_dev@localhost:5432/meetnotes"

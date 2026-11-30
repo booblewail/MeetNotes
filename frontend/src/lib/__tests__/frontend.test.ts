@@ -3,6 +3,16 @@ import { beforeEach, describe, it } from "node:test";
 import { serializeSessionMarkdown } from "../markdown.ts";
 import { applyInlineFormat, parseInlineTokens } from "../inlineFormat.ts";
 import {
+  buildDisplayMediaConstraints,
+  classifyTabAudioError,
+  supportsTabAudioCapture,
+} from "../audioCapture.ts";
+import {
+  buildSentryEnvelope,
+  parseSentryDsn,
+  scrubSensitiveText,
+} from "../monitoring.ts";
+import {
   countBufferedChunks,
   drainSessionChunks,
   enqueueAudioChunk,
@@ -244,5 +254,75 @@ describe("MeetNotes Frontend Core", () => {
       "bold"
     );
     assert.equal(unwrapped.nextValue, "Adopt OAuth2");
+  });
+
+  it("feature-detects tab audio capture and builds audio-preserving constraints", () => {
+    assert.equal(supportsTabAudioCapture({}), false);
+    assert.equal(
+      supportsTabAudioCapture({
+        mediaDevices: { getDisplayMedia: async () => ({}) },
+      }),
+      true
+    );
+
+    const constraints = buildDisplayMediaConstraints() as unknown as {
+      video: boolean;
+      audio: {
+        echoCancellation: boolean;
+        noiseSuppression: boolean;
+        autoGainControl: boolean;
+        suppressLocalAudioPlayback: boolean;
+      };
+      selfBrowserSurface: string;
+      systemAudio: string;
+    };
+    assert.equal(constraints.video, true);
+    assert.equal(constraints.audio.suppressLocalAudioPlayback, false);
+    assert.equal(constraints.audio.echoCancellation, false);
+    assert.equal(constraints.selfBrowserSurface, "exclude");
+    assert.equal(constraints.systemAudio, "include");
+
+    assert.match(
+      classifyTabAudioError(new Error("NO_AUDIO_TRACK")),
+      /Also share tab audio/
+    );
+    const canceled = Object.assign(new Error("User denied"), {
+      name: "NotAllowedError",
+    });
+    assert.match(classifyTabAudioError(canceled), /cancelled/);
+  });
+
+  it("scrubs PII from monitoring payloads and builds valid Sentry envelopes", () => {
+    const scrubbed = scrubSensitiveText(
+      "User alice@example.com failed with Bearer eyJhbGciOi.abc.def on /ws?token=secret123&foo=bar"
+    );
+    assert.equal(
+      scrubbed,
+      "User [redacted-email] failed with Bearer [redacted-token] on /ws?token=[redacted]&foo=bar"
+    );
+
+    assert.equal(parseSentryDsn(undefined), null);
+    assert.equal(parseSentryDsn("not-a-url"), null);
+
+    const parsed = parseSentryDsn("https://abc123@o100.ingest.us.sentry.io/42");
+    assert.deepEqual(parsed, {
+      endpoint: "https://o100.ingest.us.sentry.io/api/42/envelope/",
+      publicKey: "abc123",
+    });
+
+    const envelope = buildSentryEnvelope(parsed!, {
+      message: "Boom for bob@acme.dev",
+      route: "/sessions/123?token=leak",
+      source: "unit-test",
+    });
+    const lines = envelope.split("\n");
+    assert.equal(lines.length, 3);
+    const body = JSON.parse(lines[2]) as {
+      message: string;
+      tags: { route: string; source: string };
+    };
+    assert.equal(body.message, "Boom for [redacted-email]");
+    assert.equal(body.tags.route, "/sessions/123");
+    assert.equal(body.tags.source, "unit-test");
   });
 });

@@ -117,7 +117,7 @@ export default function SettingsPage() {
       <main className="mx-auto max-w-3xl space-y-8 px-4 py-8 sm:px-6">
         <div>
           <Link
-            href="/"
+            href="/meetings"
             className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-muted hover:text-ink"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -286,6 +286,14 @@ export default function SettingsPage() {
             )}
           </ul>
         </section>
+
+        <p className="text-xs text-ink-muted">
+          Questions about audio retention or subprocessors? Read our{" "}
+          <Link href="/privacy" className="font-medium text-accent underline underline-offset-2">
+            Privacy Policy
+          </Link>
+          .
+        </p>
       </main>
     </div>
   );

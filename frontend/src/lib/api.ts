@@ -71,6 +71,30 @@ function isTokenFresh(token: string, minRemainingSeconds = 60): boolean {
   }
 }
 
+export function hasFreshStoredToken(): boolean {
+  const existing = getStoredToken();
+  return Boolean(existing && isTokenFresh(existing, 0));
+}
+
+export async function fetchNeonJwtToken(): Promise<string | null> {
+  if (typeof window === "undefined") return null;
+  try {
+    const res = await fetch("/api/auth/token", {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { token?: unknown } | null;
+    if (typeof data?.token === "string" && data.token.length > 0) {
+      return data.token;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function ensureFreshToken(
   forceRefresh = false
 ): Promise<string | null> {
@@ -81,15 +105,10 @@ export async function ensureFreshToken(
   if (typeof window === "undefined" || !isNeonAuthEnabled()) {
     return existing;
   }
-  try {
-    const { authClient } = await import("./auth/client");
-    const { data, error } = await authClient.token();
-    if (!error && data?.token) {
-      setStoredToken(data.token);
-      return data.token;
-    }
-  } catch {
-    // Ignore client token fetch failures; caller handles null/401
+  const fetched = await fetchNeonJwtToken();
+  if (fetched) {
+    setStoredToken(fetched);
+    return fetched;
   }
   if (!forceRefresh && existing && isTokenFresh(existing, 0)) {
     return existing;

@@ -110,7 +110,7 @@ function WorkspaceInner() {
           {loadError}
         </p>
         <Link
-          href="/"
+          href="/meetings"
           className="inline-flex items-center gap-1.5 rounded-full bg-accent px-5 py-2 text-sm font-medium text-white"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />

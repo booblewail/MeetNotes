@@ -1,20 +1,39 @@
 "use client";
 
-import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Eye, EyeOff } from "lucide-react";
-import { ApiError, api, isNeonAuthEnabled, setStoredToken } from "@/lib/api";
+import { BrandMark } from "@/components/BrandMark";
+import {
+  ApiError,
+  api,
+  fetchNeonJwtToken,
+  isNeonAuthEnabled,
+  setStoredToken,
+} from "@/lib/api";
 import { authClient } from "@/lib/auth/client";
 
-export default function LoginPage() {
+function LoginFormInner() {
   const router = useRouter();
-  const [mode, setMode] = useState<"login" | "register">("login");
+  const searchParams = useSearchParams();
+  const initialMode =
+    searchParams.get("mode") === "register" ? "register" : "login";
+
+  const [mode, setMode] = useState<"login" | "register">(initialMode);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [fullName, setFullName] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const paramMode = searchParams.get("mode");
+    if (paramMode === "register" || paramMode === "login") {
+      setMode(paramMode);
+    }
+  }, [searchParams]);
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -39,13 +58,13 @@ export default function LoginPage() {
           );
           return;
         }
-        const { data: tokData, error: tokErr } = await authClient.token();
-        if (tokErr || !tokData?.token) {
-          setError(tokErr?.message || "Failed to obtain session token.");
+        const token = await fetchNeonJwtToken();
+        if (!token) {
+          setError("Failed to obtain session token.");
           return;
         }
-        setStoredToken(tokData.token);
-        router.push("/");
+        setStoredToken(token);
+        router.push("/meetings");
         return;
       }
 
@@ -54,7 +73,7 @@ export default function LoginPage() {
           ? await api.login({ email, password })
           : await api.register({ email, password, full_name: fullName });
       setStoredToken(res.access_token);
-      router.push("/");
+      router.push("/meetings");
     } catch (err) {
       setError(
         err instanceof ApiError
@@ -69,20 +88,10 @@ export default function LoginPage() {
   };
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-surface px-4 py-12">
+    <main className="flex min-h-screen flex-col items-center justify-center bg-surface px-4 py-12">
       <div className="w-full max-w-[400px] rounded-3xl border border-border bg-surface-elevated p-8 shadow-lg">
         <div className="flex flex-col items-center text-center">
-          <span
-            aria-hidden="true"
-            className="inline-flex h-11 w-11 items-center justify-center rounded-2xl bg-ink text-surface-elevated shadow-xs"
-          >
-            <svg viewBox="0 0 20 20" className="h-5 w-5 fill-current">
-              <rect x="3" y="7" width="2.2" height="6" rx="1.1" />
-              <rect x="7" y="4" width="2.2" height="12" rx="1.1" />
-              <rect x="11" y="6" width="2.2" height="8" rx="1.1" />
-              <rect x="15" y="8" width="2.2" height="4" rx="1.1" />
-            </svg>
-          </span>
+          <BrandMark size="lg" />
           <h1 className="mt-4 text-xl font-semibold tracking-[-0.02em] text-ink">
             {mode === "login" ? "Sign in to MeetNotes" : "Create your account"}
           </h1>
@@ -251,6 +260,30 @@ export default function LoginPage() {
           </button>
         </form>
       </div>
+
+      <div className="mt-6 flex items-center gap-4 text-xs text-ink-muted">
+        <Link href="/" className="hover:text-ink">
+          Back to home
+        </Link>
+        <span aria-hidden="true">·</span>
+        <Link href="/privacy" className="hover:text-ink">
+          Privacy Policy
+        </Link>
+      </div>
     </main>
+  );
+}
+
+export default function LoginPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="flex min-h-screen items-center justify-center bg-surface text-sm text-ink-muted">
+          Loading…
+        </main>
+      }
+    >
+      <LoginFormInner />
+    </Suspense>
   );
 }

@@ -7,11 +7,13 @@ import {
   BookmarkPlus,
   Download,
   Mic,
+  MonitorSpeaker,
   Pause,
   Play,
   Radio,
   ShieldAlert,
   Square,
+  X,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { formatOffsetMs } from "@/lib/markdown";
@@ -126,7 +128,7 @@ const MicLevelMeter = memo(function MicLevelMeter({
   return (
     <div
       className="hidden sm:flex items-end gap-0.5 h-3.5"
-      aria-label="Microphone input level"
+      aria-label="Microphone and audio input level"
     >
       {Array.from({ length: MIC_BAR_COUNT }, (_, i) => (
         <span
@@ -175,8 +177,16 @@ export function RecordingBar({
     micLevelRef,
     elapsedMs,
     micError,
+    captureMode,
+    setCaptureMode,
+    supportsTabAudio,
+    tabAudioActive,
+    tabAudioLabel,
+    tabNotice,
     currentOffsetMs,
     start,
+    attachTabAudio,
+    detachTabAudio,
     pause,
     resume,
     stop,
@@ -296,6 +306,9 @@ export function RecordingBar({
   };
 
   const displayMs = isRecording ? elapsedMs : durationMs;
+  const canStartRecording =
+    !isRecording && status !== "completed" && status !== "processing";
+  const showTabPermissionHint = canStartRecording && captureMode === "mic+tab";
 
   return (
     <>
@@ -304,7 +317,7 @@ export function RecordingBar({
           {/* Left: Back + Status + Recording Capsule */}
           <div className="flex flex-wrap items-center gap-2.5">
             <Link
-              href="/"
+              href="/meetings"
               aria-label="Back to Meetings Library"
               className="inline-flex h-9 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-ink-muted hover:bg-surface-muted hover:text-ink"
             >
@@ -314,16 +327,56 @@ export function RecordingBar({
 
             <span className="h-4 w-px bg-border" aria-hidden="true" />
 
-            {/* Recording Pill */}
-            <div className="flex items-center gap-1.5 rounded-full border border-border bg-surface p-1">
-              {!isRecording && status !== "completed" && status !== "processing" && (
+            {/* Source Selector (Pre-recording) */}
+            {canStartRecording && supportsTabAudio && (
+              <div
+                role="group"
+                aria-label="Audio input source"
+                className="inline-flex items-center rounded-full border border-border bg-surface p-0.5 text-xs"
+              >
                 <button
                   type="button"
-                  onClick={() => void start()}
+                  aria-pressed={captureMode === "mic"}
+                  onClick={() => setCaptureMode("mic")}
+                  className={`inline-flex min-h-[30px] items-center gap-1 rounded-full px-2.5 font-medium ${
+                    captureMode === "mic"
+                      ? "bg-surface-elevated text-ink shadow-xs"
+                      : "text-ink-muted hover:text-ink"
+                  }`}
+                >
+                  <Mic className="h-3 w-3" aria-hidden="true" />
+                  <span>Mic</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={captureMode === "mic+tab"}
+                  onClick={() => setCaptureMode("mic+tab")}
+                  className={`inline-flex min-h-[30px] items-center gap-1 rounded-full px-2.5 font-medium ${
+                    captureMode === "mic+tab"
+                      ? "bg-surface-elevated text-ink shadow-xs"
+                      : "text-ink-muted hover:text-ink"
+                  }`}
+                >
+                  <MonitorSpeaker className="h-3 w-3" aria-hidden="true" />
+                  <span>Mic + Tab</span>
+                </button>
+              </div>
+            )}
+
+            {/* Recording Pill */}
+            <div className="flex items-center gap-1.5 rounded-full border border-border bg-surface p-1">
+              {canStartRecording && (
+                <button
+                  type="button"
+                  onClick={() => void start(captureMode)}
                   className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-red-600 px-3.5 text-xs font-medium text-white hover:bg-red-700"
                 >
-                  <Mic className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Record</span>
+                  {captureMode === "mic+tab" ? (
+                    <MonitorSpeaker className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{captureMode === "mic+tab" ? "Record Mic + Tab" : "Record"}</span>
                 </button>
               )}
 
@@ -387,6 +440,36 @@ export function RecordingBar({
                 />
               </div>
             </div>
+
+            {/* Active recording tab audio badge or attach button */}
+            {isRecording && tabAudioActive && (
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent"
+                title={tabAudioLabel || "Browser tab audio connected"}
+              >
+                <MonitorSpeaker className="h-3 w-3" aria-hidden="true" />
+                <span>Tab audio</span>
+                <button
+                  type="button"
+                  onClick={detachTabAudio}
+                  aria-label="Stop tab audio capture"
+                  className="inline-flex h-4 w-4 items-center justify-center rounded-full hover:bg-accent/15"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </span>
+            )}
+
+            {isRecording && !tabAudioActive && supportsTabAudio && (
+              <button
+                type="button"
+                onClick={() => void attachTabAudio()}
+                className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-border px-2.5 text-[11px] font-medium text-ink-muted hover:bg-surface-muted hover:text-ink"
+              >
+                <MonitorSpeaker className="h-3 w-3" aria-hidden="true" />
+                <span>+ Tab audio</span>
+              </button>
+            )}
 
             <span className="hidden items-center gap-1.5 text-xs text-ink-muted md:inline-flex">
               <span
@@ -452,15 +535,24 @@ export function RecordingBar({
           </div>
         </div>
 
-        {(micError || pinToast) && (
-          <div className="mx-auto flex max-w-[1680px] items-center justify-between border-t border-border px-4 py-1.5 text-xs">
-            {micError ? (
-              <p role="alert" className="text-red-600 dark:text-red-400">
-                Microphone unavailable: {micError}
-              </p>
-            ) : (
-              <span />
-            )}
+        {(showTabPermissionHint || micError || tabNotice || pinToast) && (
+          <div className="mx-auto flex max-w-[1680px] flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              {micError ? (
+                <p role="alert" className="text-red-600 dark:text-red-400">
+                  Audio capture issue: {micError}
+                </p>
+              ) : tabNotice ? (
+                <p role="status" className="text-amber-700 dark:text-amber-300">
+                  {tabNotice}
+                </p>
+              ) : showTabPermissionHint ? (
+                <p className="text-ink-muted">
+                  Browser will ask you to pick a call tab (e.g. Google Meet or Zoom). Check{" "}
+                  <span className="font-medium text-ink">&ldquo;Also share tab audio&rdquo;</span> — MeetNotes ignores video and only captures audio.
+                </p>
+              ) : null}
+            </div>
             {pinToast && (
               <span role="status" className="font-medium text-amber-600 dark:text-amber-400">
                 {pinToast}
